@@ -30,8 +30,8 @@ The AVR firmware (`firmware-v1`, `firmware-v2`) needs the older Marceau from bef
 
 1. Open **File → Examples → Mirobot → firmware-v3** and **File → Save As** to a normal sketch folder, so the sketch
    has its `data` folder next to it.
-2. Select your ESP8266 board and port, and set **Tools → Flash Size** to a layout with a filesystem of at least
-   1 MB (the UI takes about 800 KB once LittleFS rounds each file up to whole blocks), e.g. `4MB (FS:2MB OTA:~1019KB)`. Upload as normal.
+2. Select your ESP8266 board and port, and set **Tools → Flash Size** to `4MB (FS:2MB OTA:~1019KB)`. The UI takes about
+   1.3 MB once LittleFS rounds each file up to whole blocks, so it doesn't fit in the 1 MB filesystem. Upload as normal.
 3. Upload the `data` folder to the filesystem: install the LittleFS upload plugin from
    [arduino-littlefs-upload](https://github.com/earlephilhower/arduino-littlefs-upload/releases) (put the `.vsix`
    in `~/.arduinoIDE/plugins/` and restart the IDE), close the Serial Monitor, then press **Ctrl+Shift+P** and run
@@ -55,9 +55,9 @@ read its filesystem after an update:
 `2072576` is the FS size for the 4MB / FS:2MB layout. Robots running older firmware still fetch the SPIFFS files
 from `downloads.mime.co.uk/Mirobot/v3/`, so leave those in place.
 
-### Movement and calibration (firmware 3.2)
+### Movement and calibration (firmware 3.1.2)
 
-Mirobot reports `3.2` as its version. The apps check it and only offer what the robot can do.
+Mirobot reports `3.1.2` as its version. The apps check it and only offer what the robot can do.
 
 - **Distances and angles can have decimals**, and what's left over after rounding to whole motor steps is carried
   into the next move, so lots of small moves add up properly.

@@ -1,5 +1,5 @@
 {
-  "version": "3.1.1",
+  "version": "3.1.2",
   "apps":[
     {
       "id":"blockly",
@@ -20,6 +20,12 @@
       "js":"point-click.js"
     },
     {
+      "id":"svg-draw",
+      "name":"Draw an SVG",
+      "description": "Import a vector image for Mirobot to draw",
+      "js":"svg-draw.js"
+    },
+    {
       "id":"python",
       "name":"Python",
       "description": "Use this powerful language to control Mirobot in your browser",
@@ -36,6 +42,12 @@
       "name":"Snap!",
       "description": "Snap! is very similar to Scratch and is good for using the addon sensors in code",
       "js":"snap.js"
+    },
+    {
+      "id":"calibrate",
+      "name":"Calibrate Mirobot",
+      "description": "Make Mirobot more accurate",
+      "js":"calibrate.js"
     }
   ]
 }
