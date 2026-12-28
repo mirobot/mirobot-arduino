@@ -55,6 +55,32 @@ read its filesystem after an update:
 `2072576` is the FS size for the 4MB / FS:2MB layout. Robots running older firmware still fetch the SPIFFS files
 from `downloads.mime.co.uk/Mirobot/v3/`, so leave those in place.
 
+### Movement and calibration (firmware 3.2)
+
+Mirobot reports `3.2` as its version. The apps check it and only offer what the robot can do.
+
+- **Distances and angles can have decimals**, and what's left over after rounding to whole motor steps is carried
+  into the next move, so lots of small moves add up properly.
+- **Both wheels start and finish together**, after any slack in the gears has been taken up.
+- **Arcs** go the right way in both directions and use the turn calibration.
+- **Smoother moves.** The motors speed up at the start of a move, and stay powered for a moment between moves so that
+  the gears don't spring back. `setSpeed` slows the robot down (25 to 100%).
+- **More calibration.** Each motor has its own slack (`calibrateRightSlack`, `calibrateLeftSlack`), `calibrateBalance`
+  straightens a robot which curves, and `resetCalibration` goes back to the defaults. The slack calibration pauses
+  between rocks so that you can see whether the wheel moves.
+- **Existing calibration is kept** when you upgrade.
+- **Stop, pause, beep, follow and collide** no longer leave the robot stuck or finish early.
+- **Drawings** can be saved on the robot (`/drawings`), and browsers can keep the pages which are built into the sketch.
+
+v1 and v2 (`firmware-v1`, `firmware-v2`) get the movement fixes. They don't have enough memory for the new commands,
+the speed setting or saved drawings. They also compile again.
+
+### Tests
+
+    sh test/run.sh
+
+runs the firmware against a simulated robot on your computer. It needs `g++`.
+
 ### Changes for ESP8266 core 3.x (2026)
 
 - **Marceau 1.0.0.** Web server and TCP now come from the ESP32Async libraries, and the UI lives on LittleFS
@@ -68,4 +94,4 @@ from `downloads.mime.co.uk/Mirobot/v3/`, so leave those in place.
   no longer redefine Marceau's macros of the same names.
 - **Access point name buffer.** It was 11 bytes for the 13-byte `Mirobot-XXXX`, so naming the network wrote past it.
 - **Settings reset once.** Marceau's settings are larger and have a new version number, so the first boot after
-  flashing resets the WiFi settings and Mirobot's calibration to their defaults.
+  flashing resets the WiFi settings. Mirobot's calibration is kept.

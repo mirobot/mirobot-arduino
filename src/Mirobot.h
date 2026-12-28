@@ -4,6 +4,8 @@
 #include "Arduino.h"
 #include <Marceau.h>
 #include <EEPROM.h>
+#include <stddef.h>
+#include "lib/StepTracker.h"
 
 #ifdef AVR
 #include "lib/HotStepper.h"
@@ -16,8 +18,6 @@
 #include <Wire.h>
 #include <ESP8266httpUpdate.h>
 #endif
-
-#define MIROBOT_SERIAL_BUFFER_LENGTH 180
 
 // The steppers have a gear ratio of 1:63.7 and have 32 steps per turn. 32 x 63.7 = 2038.4
 #define STEPS_PER_TURN    2038.0f
@@ -38,16 +38,33 @@
 #define STEPS_PER_DEGREE_V2  ((WHEEL_DISTANCE_V2 * 3.1416) / 360) * STEPS_PER_MM_V2
 
 
-#define MIROBOT_SUB_VERSION "1.1"
+#define MIROBOT_SUB_VERSION "1.2"
 
 #define EEPROM_OFFSET 0
 #define MAGIC_BYTE_1 0xF0
 #define MAGIC_BYTE_2 0x0D
-#define MIROBOT_SETTINGS_VERSION 2
+#define MIROBOT_SETTINGS_VERSION 3
+// Where the settings were when Marceau was older than 0.1.0 and had smaller settings of its own
+#define OLD_SETTINGS_OFFSET 222
 
 #define NOTE_C4  262
 
 #define SERVO_PULSES 15
+
+// Marceau has its own version of this
+#undef SLACK_CAL_DEFAULT
+#define SLACK_CAL_DEFAULT 14
+#define SLACK_CAL_MAX 49
+// How long to wait between the rocks of the slack calibration, in ms
+#define SLACK_CAL_PAUSE 500
+#define BALANCE_CAL_MAX 0.1f
+// Percentages of the normal speed
+#define SPEED_DEFAULT 100
+#define SPEED_MIN 25
+#define SPEED_MAX 100
+#define MAX_STEPS 1e7f       // more than 1 km
+#define BEEP_DEFAULT 500     // ms, if the length is left out
+#define BEEP_MAX 3600000     // ms
 
 #ifdef AVR
   #define SERVO_PIN 3
@@ -87,12 +104,16 @@ typedef enum {NORMAL, RIGHT_REVERSE, RIGHT_TURN, LEFT_REVERSE, LEFT_TURN} collid
 
 struct MirobotSettings {
   uint8_t      settingsVersion;
-  unsigned int slackCalibration;
+  unsigned int slackCalibration; // for the right motor
   float        moveCalibration;
   float        turnCalibration;
 #ifdef ESP8266
   bool         discovery;
 #endif
+  // Added in version 3. Only ever add to the end so that older settings can still be read
+  unsigned int leftSlackCalibration;
+  float        wheelBalance;     // 0.01 gives the right wheel 1% more steps and the left 1% less
+  unsigned int speed;
 };
 
 static void _version(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
@@ -118,8 +139,16 @@ static void _follow(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &ou
 static void _collide(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 static void _beep(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 static void _calibrateSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _calibrateRightSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _calibrateLeftSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _leftSlackCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _wheelBalance(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _calibrateBalance(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _resetCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 static void _arc(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 #ifdef ESP8266
+static void _speed(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
+static void _setSpeed(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 static void _updateFirmware(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 static void _updateUI(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson);
 #endif //ESP8266
@@ -130,10 +159,10 @@ class Mirobot {
     void begin();
     void begin(unsigned char);
     void enableSerial();
-    void forward(int distance);
-    void back(int distance);
-    void right(int angle);
-    void left(int angle);
+    void forward(float distance);
+    void back(float distance);
+    void right(float angle);
+    void left(float angle);
     void penup();
     void pendown();
     void pause();
@@ -147,12 +176,17 @@ class Mirobot {
     void arc(float, float);
     boolean ready();
     void loop();
-    void calibrateSlack(unsigned int);
+    void calibrateSlack(int);
+    void calibrateRightSlack(int);
+    void calibrateLeftSlack(int);
+    void calibrateBalance(float);
     void calibrateMove(float);
     void calibrateTurn(float);
+    void resetCalibration();
     static Mirobot getMeArmInstance();
 #ifdef ESP8266
     void enableWifi();
+    void setSpeed(int);
     void updateFirmware();
     void updateHandler();
     void updateUI();
@@ -177,7 +211,9 @@ class Mirobot {
     void sensorNotifier();
     void checkState();
     void initSettings();
+    void defaultCalibration();
     void saveSettings();
+    boolean loadSettings(uint16_t offset, uint8_t version);
     void checkReady();
     void version(char);
     void initCmds();
@@ -194,8 +230,12 @@ class Mirobot {
     Mirobot& self() { return *this; }
     penState_t penState;
     void setPenState(penState_t);
-    void takeUpSlack(byte, byte);
+    void moveMotors(float, float);
+    void turnMotors(long, long);
+    void movementHandler();
+    boolean movementComplete();
     void calibrateHandler();
+    void endSlackCalibration();
     unsigned long next_servo_pulse;
     unsigned long next_led_pulse = 0;
     unsigned char servo_pulses_left;
@@ -206,14 +246,21 @@ class Mirobot {
     float steps_per_degree;
     int penup_delay;
     int pendown_delay;
-    int wheel_distance;
+    float wheel_distance;
     long beepComplete;
-    boolean calibratingSlack = false;
+    boolean calibratingRightSlack = false;
+    boolean calibratingLeftSlack = false;
+    long rightRocked = 0;
+    long leftRocked = 0;
+    unsigned long lastRock = 0;
+    // The move to do once the slack in the gears has been taken up
+    boolean movePending = false;
+    long pendingRight;
+    long pendingLeft;
+    StepTracker rightTracker;
+    StepTracker leftTracker;
     long nextADCRead;
     bool serialEnabled = false;
-    unsigned long last_char;
-    char serial_buffer[MIROBOT_SERIAL_BUFFER_LENGTH];
-    int serial_buffer_pos;
     boolean leftCollide;
     boolean rightCollide;
     uint8_t leftLineSensor;

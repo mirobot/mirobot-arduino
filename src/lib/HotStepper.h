@@ -14,7 +14,7 @@ class HotStepper {
     static void begin();
     void instanceSetup();
     void turn(long steps, byte direction);
-    void turn(long steps, byte direction, float rate);
+    void turn(long steps, byte direction, long periods);
     boolean ready();
     long remaining();
     void release();
@@ -23,7 +23,6 @@ class HotStepper {
     void resume();
     void stop();
     boolean checkReady();
-    byte lastDirection;
   private:
     static HotStepper *firstInstance;
     HotStepper *nextInstance;
@@ -32,16 +31,18 @@ class HotStepper {
     volatile uint8_t* _port;
     byte _pinmask;
     volatile long _remaining;
+    long _steps;
+    long _periods;
+    long _progress;
     static void disableInterrupts();
     static void enableInterrupts();
     byte _dir;
+    byte _position;
     byte nextStep();
     void setStep(byte);
     void setNextStep();
     void trigger();
     byte pad(byte, byte);
-    byte unpad(byte, byte);
-    int _counterMax;
     int counter;
 };
 

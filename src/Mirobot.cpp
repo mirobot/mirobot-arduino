@@ -1,6 +1,14 @@
 #include "Mirobot.h"
+#ifdef ESP8266
+#include "lib/DrawingStore.h"
+#include "lib/WebCache.h"
+#endif
 
+#ifdef ESP8266
+Marceau<34> marcel;
+#else
 Marceau<26> marcel;
+#endif
 
 Mirobot *Mirobot::mainInstance;
 
@@ -20,6 +28,7 @@ ShiftStepper leftMotor(1);
 Mirobot::Mirobot(){
   mainInstance = this;
   blocking = true;
+  paused = false;
   nextADCRead = 0;
   beepComplete = 0;
   initCmds();
@@ -65,6 +74,10 @@ void Mirobot::begin(unsigned char v){
 #endif
   // Pull the settings out of memory
   initSettings();
+#ifdef ESP8266
+  // Our settings are stored after Marceau's own
+  marcel.reserveDeviceSettings(sizeof(settings) + 2);
+#endif
   // Start marceau processing commands
   marcel.begin();
 }
@@ -114,6 +127,8 @@ void Mirobot::beginWifi(){
   generateAPName(defaultAPName);
   marcel.setDefaultAPName(defaultAPName);
   marcel.setHostname("local.mirobot.io");
+  beginDrawingStore();
+  beginWebCache();
   marcel.enableWifi();
 }
 
@@ -129,30 +144,49 @@ void Mirobot::sendDiscovery(){
 }
 #endif //ESP8266
 
+static bool validCalibration(float amount){
+  return fabsf(amount) > 0.5f && fabsf(amount) < 1.5f;
+}
+
+// Load settings that were saved by a particular version. Returns false if there aren't any or they're bad
+boolean Mirobot::loadSettings(uint16_t offset, uint8_t version){
+  if(EEPROM.read(offset) != MAGIC_BYTE_1 || EEPROM.read(offset + 1) != MAGIC_BYTE_2 || EEPROM.read(offset + 2) != version) return false;
+  unsigned int len = sizeof(settings);
+  if(version == 2) len = offsetof(MirobotSettings, leftSlackCalibration);
+  for (unsigned int t=0; t<len; t++){
+    *((char*)&settings + t) = EEPROM.read(offset + 2 + t);
+  }
+  if(version == 2){
+    // Keep the existing calibration and fill in the settings which have been added since
+    settings.leftSlackCalibration = settings.slackCalibration;
+    settings.wheelBalance = 0;
+    settings.speed = SPEED_DEFAULT;
+  }
+  settings.settingsVersion = MIROBOT_SETTINGS_VERSION;
+  // Sanity check the values to make sure they look correct
+  return settings.slackCalibration <= SLACK_CAL_MAX &&
+    settings.leftSlackCalibration <= SLACK_CAL_MAX &&
+    validCalibration(settings.moveCalibration) &&
+    validCalibration(settings.turnCalibration) &&
+    fabsf(settings.wheelBalance) <= BALANCE_CAL_MAX &&
+    settings.speed >= SPEED_MIN && settings.speed <= SPEED_MAX;
+}
+
 void Mirobot::initSettings(){
   uint16_t eepromOffset = sizeof(MarceauSettings) + 2;
+#ifdef ESP8266
   EEPROM.begin(sizeof(MarceauSettings) + sizeof(settings)+4);
-  if(EEPROM.read(eepromOffset) == MAGIC_BYTE_1 && EEPROM.read(eepromOffset + 1) == MAGIC_BYTE_2 && EEPROM.read(eepromOffset + 2) == MIROBOT_SETTINGS_VERSION){
-    // We've previously written something valid to the EEPROM
-    for (unsigned int t=0; t<sizeof(settings); t++){
-      *((char*)&settings + t) = EEPROM.read(eepromOffset + 2 + t);
-    }
-    // Sanity check the values to make sure they look correct
-    if(settings.settingsVersion == MIROBOT_SETTINGS_VERSION &&
-       settings.slackCalibration < 50 &&
-       abs(settings.moveCalibration) > 0.5f &&
-       abs(settings.moveCalibration) < 1.5f &&
-       abs(settings.turnCalibration) > 0.5f &&
-       abs(settings.turnCalibration) < 1.5f){
-      // The values look OK so let's leave them as they are
-      return;
-    }
-  }
+#endif
+  if(loadSettings(eepromOffset, MIROBOT_SETTINGS_VERSION)) return;
+  if(loadSettings(eepromOffset, 2)) return saveSettings();
+#ifdef ESP8266
+  // This has to happen before Marceau starts because its settings now cover the old location
+  if(loadSettings(OLD_SETTINGS_OFFSET, 2)) return saveSettings();
+#endif
   // Either this is the first boot or the settings are bad so let's reset them
   settings.settingsVersion = MIROBOT_SETTINGS_VERSION;
-  settings.slackCalibration = 14;
-  settings.moveCalibration = 1.0f;
-  settings.turnCalibration = 1.0f;
+  defaultCalibration();
+  settings.speed = SPEED_DEFAULT;
 #ifdef ESP8266
   settings.discovery = true;
 #endif //ESP8266
@@ -160,7 +194,9 @@ void Mirobot::initSettings(){
 }
 
 void Mirobot::saveSettings(){
+#ifdef ESP8266
   EEPROM.begin(sizeof(MarceauSettings) + sizeof(settings)+4);
+#endif //ESP8266
   uint16_t eepromOffset = sizeof(MarceauSettings) + 2;
   EEPROM.write(eepromOffset, MAGIC_BYTE_1);
   EEPROM.write(eepromOffset + 1, MAGIC_BYTE_2);
@@ -196,58 +232,95 @@ void Mirobot::initCmds(){
   marcel.addCmd("follow",           _follow,           false);
   marcel.addCmd("collide",          _collide,          false);
   marcel.addCmd("beep",             _beep,             false);
-  marcel.addCmd("calibrateSlack",   _calibrateSlack,   false);
+  marcel.addCmd("calibrateSlack",   _calibrateSlack,   true);
   marcel.addCmd("arc",              _arc,              false);
 #ifdef ESP8266
+  // The older boards don't have enough memory for any more commands
+  marcel.addCmd("speed",                _speed,                true);
+  marcel.addCmd("setSpeed",             _setSpeed,             true);
+  marcel.addCmd("calibrateRightSlack",  _calibrateRightSlack,  true);
+  marcel.addCmd("calibrateLeftSlack",   _calibrateLeftSlack,   true);
+  marcel.addCmd("leftSlackCalibration", _leftSlackCalibration, true);
+  marcel.addCmd("wheelBalance",         _wheelBalance,         true);
+  marcel.addCmd("calibrateBalance",     _calibrateBalance,     true);
+  marcel.addCmd("resetCalibration",     _resetCalibration,     true);
   marcel.addCmd("updateFirmware",   _updateFirmware,   true);
   marcel.addCmd("updateUI",         _updateUI,         true);
 #endif //ESP8266
 }
 
-void Mirobot::takeUpSlack(byte rightMotorDir, byte leftMotorDir){
-  // Take up the slack on each motor
-  if(rightMotor.lastDirection != rightMotorDir){
-    rightMotor.turn(settings.slackCalibration, rightMotorDir);
+// Keep to something that can be counted in steps, in case the distance isn't a sensible number
+static float limitSteps(float steps){
+  if(steps != steps) return 0; // not a number
+  return constrain(steps, -MAX_STEPS, MAX_STEPS);
+}
+
+// Move both of the motors. Positive steps are FORWARD and negative are BACKWARD
+void Mirobot::moveMotors(float right, float left){
+  endSlackCalibration();
+  right = limitSteps(right);
+  left = limitSteps(left);
+  pendingRight = rightTracker.wholeSteps(right * settings.moveCalibration * (1 + settings.wheelBalance));
+  pendingLeft = leftTracker.wholeSteps(left * settings.moveCalibration * (1 - settings.wheelBalance));
+  // Take up the slack in any motors that are changing direction first. The movementHandler
+  // starts the real move when that's finished.
+  turnMotors(
+    rightTracker.slackSteps(pendingRight, settings.slackCalibration),
+    leftTracker.slackSteps(pendingLeft, settings.leftSlackCalibration)
+  );
+  movePending = true;
+  movementHandler();
+  wait();
+}
+
+// Turn the motors so that they both start and finish at the same time
+void Mirobot::turnMotors(long right, long left){
+  long periods = max(labs(right), labs(left));
+  // tone() keeps hold of the timer that the motors use, even after the beep has finished
+  noTone(SPEAKER_PIN);
+#ifdef ESP8266
+  ShiftStepper::setSpeed(settings.speed);
+#endif
+  rightMotor.turn(right, FORWARD, periods);
+  leftMotor.turn(left, FORWARD, periods);
+}
+
+void Mirobot::movementHandler(){
+  if(movePending && !paused && rightMotor.ready() && leftMotor.ready()){
+    movePending = false;
+    turnMotors(pendingRight, pendingLeft);
   }
-  if(leftMotor.lastDirection != leftMotorDir){
-    leftMotor.turn(settings.slackCalibration, leftMotorDir);
-  }
 }
 
-void Mirobot::forward(int distance){
-  takeUpSlack(FORWARD, BACKWARD);
-  rightMotor.turn(distance * steps_per_mm * settings.moveCalibration, FORWARD);
-  leftMotor.turn(distance * steps_per_mm * settings.moveCalibration, BACKWARD);
-  wait();
+boolean Mirobot::movementComplete(){
+  return !movePending && rightMotor.ready() && leftMotor.ready();
 }
 
-void Mirobot::back(int distance){
-  takeUpSlack(BACKWARD, FORWARD);
-  rightMotor.turn(distance * steps_per_mm * settings.moveCalibration, BACKWARD);
-  leftMotor.turn(distance * steps_per_mm * settings.moveCalibration, FORWARD);
-  wait();
+void Mirobot::forward(float distance){
+  moveMotors(distance * steps_per_mm, -distance * steps_per_mm);
 }
 
-void Mirobot::left(int angle){
-  takeUpSlack(FORWARD, FORWARD);
-  rightMotor.turn(angle * steps_per_degree * settings.moveCalibration * settings.turnCalibration, FORWARD);
-  leftMotor.turn(angle * steps_per_degree * settings.moveCalibration * settings.turnCalibration, FORWARD);
-  wait();
+void Mirobot::back(float distance){
+  moveMotors(-distance * steps_per_mm, distance * steps_per_mm);
 }
 
-void Mirobot::right(int angle){
-  takeUpSlack(BACKWARD, BACKWARD);
-  rightMotor.turn(angle * steps_per_degree * settings.moveCalibration * settings.turnCalibration, BACKWARD);
-  leftMotor.turn(angle * steps_per_degree * settings.moveCalibration * settings.turnCalibration, BACKWARD);
-  wait();
+void Mirobot::left(float angle){
+  float steps = angle * steps_per_degree * settings.turnCalibration;
+  moveMotors(steps, steps);
+}
+
+void Mirobot::right(float angle){
+  left(-angle);
 }
 
 void Mirobot::penup(){
+  endSlackCalibration();
   setPenState(UP);
   wait();
 }
 
 void Mirobot::pendown(){
+  endSlackCalibration();
   setPenState(DOWN);
   wait();
 }
@@ -267,9 +340,19 @@ void Mirobot::resume(){
 void Mirobot::stop(){
   rightMotor.stop();
   leftMotor.stop();
+  // Otherwise the next move would never start
+  resume();
   following = false;
   colliding = false;
-  calibratingSlack = false;
+  endSlackCalibration();
+  movePending = false;
+  _collideStatus = NORMAL;
+  rightTracker.clearRemainder();
+  leftTracker.clearRemainder();
+  if(beepComplete){
+    noTone(SPEAKER_PIN);
+    beepComplete = 0;
+  }
 }
 
 void Mirobot::follow(){
@@ -277,10 +360,12 @@ void Mirobot::follow(){
 }
 
 int Mirobot::followState(){
+  readSensors();
   return leftLineSensor - rightLineSensor;
 }
 
 void Mirobot::collide(){
+  _collideStatus = NORMAL;
   colliding = true;
 }
 
@@ -298,6 +383,13 @@ collideState_t Mirobot::collideState(){
 }
 
 void Mirobot::beep(int duration){
+  endSlackCalibration();
+  // tone() would carry on forever if this was 0
+  if(duration <= 0) return;
+#ifdef ESP8266
+  // tone() takes over the timer, so the motors wouldn't be able to turn themselves off
+  ShiftStepper::release();
+#endif
   tone(SPEAKER_PIN, NOTE_C4, duration);
   beepComplete = millis() + duration;
 }
@@ -314,34 +406,28 @@ void Mirobot::arc(float angle, float radius){
   //   distance = 6.283185 * radius * (angle / 360)
   //   distance = 0.017453 * radius * angle
   float right_distance, left_distance;
-  float right_rate, left_rate;
-  int wheel_distance = 120;
 
   // extract the sign of the direction (+1 / -1) which will give us the correct distance to turn the steppers
-  char dir = (radius > 0) - (radius < 0);
+  // This can't be a char because they're unsigned on the ESP8266
+  int dir = (radius > 0) - (radius < 0);
 
   // work out the distances each wheel has to move
-  right_distance = 0.017453 * (radius - (wheel_distance / 2.0)) * angle * dir;
-  left_distance = 0.017453 * (radius + (wheel_distance / 2.0)) * angle * dir;
+  // The turn calibration corrects the distance between the wheels, the same as it does for left and right
+  float half_width = wheel_distance / 2.0 * settings.turnCalibration;
+  right_distance = 0.0174533 * (radius - half_width) * angle * dir;
+  left_distance = 0.0174533 * (radius + half_width) * angle * dir;
 
-  // work out the rate the wheel should move relative to full speed
-  right_rate = abs((right_distance > left_distance) ? 1 : (right_distance / left_distance));
-  left_rate = abs((right_distance > left_distance) ? (left_distance / right_distance) : 1);
-
-  // move the wheels
-  takeUpSlack((right_distance > 0), (left_distance < 0));
-  rightMotor.turn(abs(right_distance) * steps_per_mm * settings.moveCalibration, (right_distance > 0), right_rate);
-  leftMotor.turn(abs(left_distance) * steps_per_mm * settings.moveCalibration, (left_distance < 0), left_rate);
-  wait();
+  moveMotors(right_distance * steps_per_mm, -left_distance * steps_per_mm);
 }
 
 boolean Mirobot::ready(){
-  return (rightMotor.ready() && leftMotor.ready() && !servo_pulses_left && beepComplete < millis());
+  return (movementComplete() && !servo_pulses_left && beepComplete < millis());
 }
 
 void Mirobot::wait(){
   if(blocking){
     while(!ready()){
+      movementHandler();
       if(servo_pulses_left){
         servoHandler();
       }
@@ -351,23 +437,28 @@ void Mirobot::wait(){
 
 void Mirobot::setPenState(penState_t state){
   penState = state;
+#ifdef ESP8266
+  // The batteries might not manage the servo and both of the motors at once
+  ShiftStepper::releaseSoon();
+#endif
   servo_pulses_left = SERVO_PULSES;
   next_servo_pulse = 0;
 }
 
 void Mirobot::followHandler(){
-  if(rightMotor.ready() && leftMotor.ready()){
+  readSensors();
+  if(movementComplete()){
     int diff = leftLineSensor - rightLineSensor;
     if(diff > 5){
       if(hwVersion == 1){
         right(1);
-      }else if(hwVersion == 2){
+      }else{
         left(1);
       }
     }else if(diff < -5){
       if(hwVersion == 1){
         left(1);
-      }else if(hwVersion == 2){
+      }else{
         right(1);
       }
     }else{
@@ -386,11 +477,11 @@ void Mirobot::collideHandler(){
       _collideStatus = RIGHT_REVERSE;
       back(50);
     }else{
-      if(rightMotor.ready() && leftMotor.ready()){
+      if(movementComplete()){
         forward(1000);
       }
     }
-  }else if(rightMotor.ready() && leftMotor.ready()){
+  }else if(movementComplete()){
     switch(_collideStatus){
       case LEFT_REVERSE :
         _collideStatus = LEFT_TURN;
@@ -551,32 +642,104 @@ void Mirobot::version(char v){
   }
 }
 
-void Mirobot::calibrateSlack(unsigned int amount){
-  settings.slackCalibration = amount;
-  saveSettings();
-  calibratingSlack = true;
-  rightMotor.turn(1, FORWARD);
-  leftMotor.turn(1, BACKWARD);
+// The slack calibration rocks the motors backwards and forwards by the amount of slack until it is
+// told to stop. The wheels only move if the amount is more than the slack in the gears.
+void Mirobot::calibrateSlack(int amount){
+  calibrateRightSlack(amount);
+  calibrateLeftSlack(amount);
+  calibratingRightSlack = true;
 }
 
+void Mirobot::calibrateRightSlack(int amount){
+  settings.slackCalibration = constrain(amount, 0, SLACK_CAL_MAX);
+  saveSettings();
+  calibratingRightSlack = true;
+  calibratingLeftSlack = false;
+}
+
+void Mirobot::calibrateLeftSlack(int amount){
+  settings.leftSlackCalibration = constrain(amount, 0, SLACK_CAL_MAX);
+  saveSettings();
+  calibratingLeftSlack = true;
+  calibratingRightSlack = false;
+}
+
+// Bad values are ignored because they would make all of the settings be reset on the next boot
 void Mirobot::calibrateMove(float amount){
+  if(!validCalibration(amount)) return;
   settings.moveCalibration = amount;
   saveSettings();
 }
 
 void Mirobot::calibrateTurn(float amount){
+  if(!validCalibration(amount)) return;
   settings.turnCalibration = amount;
   saveSettings();
 }
 
+void Mirobot::calibrateBalance(float amount){
+  if(!(fabsf(amount) <= BALANCE_CAL_MAX)) return;
+  settings.wheelBalance = amount;
+  saveSettings();
+}
+
+#ifdef ESP8266
+void Mirobot::setSpeed(int percent){
+  if(percent < SPEED_MIN || percent > SPEED_MAX) return;
+  settings.speed = percent;
+  saveSettings();
+}
+#endif //ESP8266
+
+void Mirobot::defaultCalibration(){
+  settings.slackCalibration = SLACK_CAL_DEFAULT;
+  settings.leftSlackCalibration = SLACK_CAL_DEFAULT;
+  settings.wheelBalance = 0;
+  settings.moveCalibration = 1.0f;
+  settings.turnCalibration = 1.0f;
+}
+
+void Mirobot::resetCalibration(){
+  defaultCalibration();
+  saveSettings();
+}
+
+// Rock out and back again. Going back by the distance that we went out keeps the resting point the
+// same when the amount is changed part way through, otherwise that would nudge the wheel.
+static long nextRock(long &rocked, StepTracker &tracker, unsigned int slack){
+  long steps = rocked ? -rocked : (tracker.direction > 0 ? -1 : 1) * (long)slack;
+  rocked = rocked ? 0 : steps;
+  if(steps) tracker.direction = steps > 0 ? 1 : -1;
+  return steps;
+}
+
 void Mirobot::calibrateHandler(){
-  if(calibratingSlack && rightMotor.ready() && leftMotor.ready()){
-    takeUpSlack((rightMotor.lastDirection == FORWARD ? BACKWARD : FORWARD), (leftMotor.lastDirection == FORWARD ? BACKWARD : FORWARD));
+  if((!calibratingRightSlack && !calibratingLeftSlack) || paused) return;
+  if(!ready()){
+    lastRock = millis();
+    return;
   }
+  // Without a pause it reverses so quickly that it just shakes, and you can't tell if the wheel moves
+  if(millis() - lastRock < SLACK_CAL_PAUSE) return;
+  turnMotors(
+    calibratingRightSlack ? nextRock(rightRocked, rightTracker, settings.slackCalibration) : 0,
+    calibratingLeftSlack ? nextRock(leftRocked, leftTracker, settings.leftSlackCalibration) : 0
+  );
+}
+
+// It would carry on until it was told to stop, so any other command would never be able to finish
+void Mirobot::endSlackCalibration(){
+  if(!calibratingRightSlack && !calibratingLeftSlack) return;
+  calibratingRightSlack = false;
+  calibratingLeftSlack = false;
+  rightRocked = leftRocked = 0;
+  rightMotor.stop();
+  leftMotor.stop();
 }
 
 void Mirobot::checkReady(){
-  if(ready()){
+  // Following and colliding carry on until they're told to stop, even if they're between moves
+  if(ready() && !following && !colliding){
     marcel.cmdComplete();
   }
 }
@@ -619,8 +782,8 @@ void Mirobot::loop(){
   marcel.loop();
   ledHandler();
   servoHandler();
+  movementHandler();
   autoHandler();
-  calibrateHandler();
   sensorNotifier();
 #ifdef ESP8266
   if(wifiEnabled){
@@ -629,6 +792,8 @@ void Mirobot::loop(){
   }
 #endif
   checkReady();
+  // This is after checkReady so that the last command can finish before it starts
+  calibrateHandler();
 }
 
 /*******************************************************
@@ -636,6 +801,17 @@ void Mirobot::loop(){
 /* Function callback handlers
 /*
 *******************************************************/
+
+// The argument is missing if the app sent something that isn't a number
+static float numberArg(ArduinoJson::JsonObject &inJson){
+  const char *arg = inJson["arg"].asString();
+  return arg ? atof(arg) : 0;
+}
+
+static boolean booleanArg(ArduinoJson::JsonObject &inJson){
+  const char *arg = inJson["arg"].asString();
+  return !arg || strcmp(arg, "false");
+}
 
 static void _version(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
   outJson["msg"] = Mirobot::mainInstance->versionStr;
@@ -671,7 +847,7 @@ static void _collideState(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObje
 }
 
 static void _collideNotify(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->collideNotify = !!strcmp(inJson["arg"], "false");
+  Mirobot::mainInstance->collideNotify = booleanArg(inJson);
 }
 
 static void _followState(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
@@ -679,7 +855,7 @@ static void _followState(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObjec
 }
 
 static void _followNotify(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->followNotify = !!strcmp(inJson["arg"].asString(), "false");
+  Mirobot::mainInstance->followNotify = booleanArg(inJson);
 }
 
 static void _slackCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
@@ -687,35 +863,39 @@ static void _slackCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::Json
 }
 
 static void _moveCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  outJson["msg"] = Mirobot::mainInstance->settings.moveCalibration;
+  outJson.set("msg", Mirobot::mainInstance->settings.moveCalibration, 5); // the default is only 2 decimal places
 }
 
 static void _turnCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  outJson["msg"] = Mirobot::mainInstance->settings.turnCalibration;
+  outJson.set("msg", Mirobot::mainInstance->settings.turnCalibration, 5);
 }
 
 static void _calibrateMove(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->calibrateMove(atof(inJson["arg"].asString()));
+  Mirobot::mainInstance->calibrateMove(numberArg(inJson));
 }
 
 static void _calibrateTurn(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->calibrateTurn(atof(inJson["arg"].asString()));
+  Mirobot::mainInstance->calibrateTurn(numberArg(inJson));
+}
+
+static void _resetCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  Mirobot::mainInstance->resetCalibration();
 }
 
 static void _forward(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->forward(atoi(inJson["arg"].asString()));
+  Mirobot::mainInstance->forward(numberArg(inJson));
 }
 
 static void _back(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->back(atoi(inJson["arg"].asString()));
+  Mirobot::mainInstance->back(numberArg(inJson));
 }
 
 static void _right(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->right(atoi(inJson["arg"].asString()));
+  Mirobot::mainInstance->right(numberArg(inJson));
 }
 
 static void _left(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->left(atoi(inJson["arg"].asString()));
+  Mirobot::mainInstance->left(numberArg(inJson));
 }
 
 static void _penup(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
@@ -735,11 +915,43 @@ static void _collide(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &o
 }
 
 static void _beep(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->beep(atoi(inJson["arg"].asString()));
+  const char *arg = inJson["arg"].asString();
+  float duration = arg ? atof(arg) : BEEP_DEFAULT;
+  Mirobot::mainInstance->beep(duration > 0 ? constrain(duration, 1, BEEP_MAX) : 0);
 }
 
+#ifdef ESP8266
+static void _speed(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  outJson["msg"] = Mirobot::mainInstance->settings.speed;
+}
+
+static void _setSpeed(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  Mirobot::mainInstance->setSpeed(numberArg(inJson));
+}
+#endif //ESP8266
+
 static void _calibrateSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
-  Mirobot::mainInstance->calibrateSlack(atoi(inJson["arg"].asString()));
+  Mirobot::mainInstance->calibrateSlack(numberArg(inJson));
+}
+
+static void _calibrateRightSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  Mirobot::mainInstance->calibrateRightSlack(numberArg(inJson));
+}
+
+static void _calibrateLeftSlack(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  Mirobot::mainInstance->calibrateLeftSlack(numberArg(inJson));
+}
+
+static void _leftSlackCalibration(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  outJson["msg"] = Mirobot::mainInstance->settings.leftSlackCalibration;
+}
+
+static void _wheelBalance(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  outJson.set("msg", Mirobot::mainInstance->settings.wheelBalance, 5);
+}
+
+static void _calibrateBalance(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){
+  Mirobot::mainInstance->calibrateBalance(numberArg(inJson));
 }
 
 static void _arc(ArduinoJson::JsonObject &inJson, ArduinoJson::JsonObject &outJson){

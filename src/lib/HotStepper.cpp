@@ -10,6 +10,7 @@ HotStepper::HotStepper(volatile uint8_t* port, byte pinmask) {
   _pinmask = pinmask;
   _remaining = 0;
   _paused = false;
+  _position = B0001;
   counter = PULSE_PER_3MS;
   release();
   if(firstInstance){
@@ -60,49 +61,66 @@ void HotStepper::stop(){
 }
 
 void HotStepper::turn(long steps, byte direction){
-  turn(steps, direction, 1.0);
+  turn(steps, direction, steps);
 }
 
-void HotStepper::turn(long steps, byte direction, float rate){
+// Spread the steps evenly over a number of step periods. This lets motors which need to go
+// different distances start and finish at the same time.
+void HotStepper::turn(long steps, byte direction, long periods){
   if(steps < 0){
     steps = -steps;
     direction = !direction;
   }
-  _remaining = steps;
+  if(periods < 0) periods = -periods;
+  if(periods < steps) periods = steps;
+  cli(); // so that the interrupt doesn't see some of the old values
   _dir = direction;
-  _counterMax = PULSE_PER_3MS / rate;
-  counter = _counterMax;
-  lastDirection = direction;
-  enableInterrupts();
+  _steps = steps;
+  _periods = periods;
+  _progress = 0;
+  counter = PULSE_PER_3MS;
+  _remaining = steps;
+  sei();
+  if(steps > 0) enableInterrupts();
 }
 
 boolean HotStepper::ready(){
-  return (_remaining == 0);
+  return remaining() == 0;
 }
 
 long HotStepper::remaining(){
-  return _remaining;
+  // It takes several instructions to read this, so it could change half way through
+  uint8_t oldSREG = SREG;
+  cli();
+  long steps = _remaining;
+  SREG = oldSREG;
+  return steps;
 }
 
 byte HotStepper::nextStep(){
-  byte currentStep = unpad(((byte)*_port), _pinmask);
-  switch(currentStep){
-    case B0000:
-    case B0001:
-      return (_dir == FORWARD ? B0010 : B1000);
+  // The pins are all off between moves, so carry on from where the motor was left. Starting from the
+  // same place every time makes it skip
+  switch(_position){
     case B0010:
       return (_dir == FORWARD ? B0100 : B0001);
     case B0100:
       return (_dir == FORWARD ? B1000 : B0010);
     case B1000:
       return (_dir == FORWARD ? B0001 : B0100);
+    default:
+      return (_dir == FORWARD ? B0010 : B1000);
   }
 }
 
 void HotStepper::setNextStep(){
   if(_remaining > 0 && !_paused){
-    _remaining--;
-    setStep(nextStep());
+    _progress += _steps;
+    if(_progress >= _periods){
+      _progress -= _periods;
+      _remaining--;
+      _position = nextStep();
+      setStep(_position);
+    }
   }else{
     release();
   }
@@ -135,28 +153,9 @@ byte HotStepper::pad(byte input, byte mask){
   return output;
 }
 
-byte HotStepper::unpad(byte input, byte mask){
-  byte output = 0;
-  for(char i=0; i<8; i++){
-    if((mask & 1)){
-      //We should use this pin
-      if(input & 1){
-        output |= 0b00001000;
-      }else{
-        output &= 0b11110111;
-      }
-      if(mask > 1){
-        output >>= 1;
-      }
-    }
-    input >>= 1;
-    mask >>= 1;
-  }
-  return output;
-}
 void HotStepper::release(){
   setStep(0);
-  if(firstInstance->checkReady()){
+  if(firstInstance && firstInstance->checkReady()){
     disableInterrupts();
   }
 }
@@ -195,7 +194,7 @@ void HotStepper::disableInterrupts(){
 
 void HotStepper::trigger(){
   if(!--counter){
-    counter = _counterMax;
+    counter = PULSE_PER_3MS;
     setNextStep();
   }
   if(nextInstance){
